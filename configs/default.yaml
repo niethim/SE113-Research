@@ -1,0 +1,106 @@
+# Default 4 GB VRAM-safe pipeline configuration (NVIDIA RTX A500 Laptop GPU)
+seed: 42
+
+git:
+  workers: 4
+  clone_timeout_s: 120
+  diff_timeout_s: 30
+  max_diff_bytes: 524288
+  allow_local_repos: false
+  ignored_lockfiles:
+    - package-lock.json
+    - yarn.lock
+    - pnpm-lock.yaml
+    - poetry.lock
+    - uv.lock
+    - Cargo.lock
+    - go.sum
+    - composer.lock
+    - Gemfile.lock
+    - Pipfile.lock
+
+ingest:
+  max_stdout_chars: 200000
+  max_stderr_chars: 100000
+  max_json_cell_bytes: 10485760
+
+format:
+  max_ci_log_chars: 1200
+  max_diff_chars_stage1: 8000
+  max_diff_chars_stage2: 6000
+  max_paths: 32
+
+split:
+  strategy: repo
+  train_ratio: 0.70
+  val_ratio: 0.15
+  test_ratio: 0.15
+  allow_single_repo_fallback: false
+
+stage1:
+  model_name_or_path: microsoft/codebert-base
+  max_length: 512
+  batch_size: 2
+  eval_batch_size: 4
+  grad_accum_steps: 8
+  learning_rate: 2.0e-5
+  weight_decay: 0.01
+  epochs: 3
+  fp16: auto
+  gradient_checkpointing: true
+  max_grad_norm: 1.0
+  threshold_metric: f1
+
+stage2_clf:
+  model_name_or_path: microsoft/codebert-base
+  max_length: 512
+  batch_size: 2
+  eval_batch_size: 4
+  grad_accum_steps: 8
+  learning_rate: 2.0e-5
+  weight_decay: 0.01
+  epochs: 4
+  fp16: auto
+  gradient_checkpointing: true
+  max_grad_norm: 1.0
+  class_weights: balanced
+
+stage2_patch:
+  model_name_or_path: Salesforce/codet5-small
+  max_source_length: 512
+  max_target_length: 256
+  batch_size: 2
+  eval_batch_size: 2
+  grad_accum_steps: 8
+  learning_rate: 5.0e-5
+  weight_decay: 0.01
+  epochs: 4
+  fp16: auto
+  gradient_checkpointing: true
+  max_grad_norm: 1.0
+  num_beams: 2
+
+label_aliases:
+  pass: PASS
+  normal_pass: PASS
+  type_a: TYPE_A
+  "type_a: semantic bug": TYPE_A
+  semantic_bug: TYPE_A
+  "semantic bug": TYPE_A
+  type_b: TYPE_B
+  "type_b: dependency": TYPE_B
+  dependency: TYPE_B
+  type_c: TYPE_C
+  "type_c: pipeline config": TYPE_C
+  pipeline_config: TYPE_C
+  "pipeline config": TYPE_C
+  type_d: TYPE_D
+  "type_d: flaky / infra": TYPE_D
+  flaky: TYPE_D
+  "flaky / infra": TYPE_D
+  flaky_infra: TYPE_D
+  infra: TYPE_D
+  type_e: TYPE_E
+  "type_e: pre-existing": TYPE_E
+  pre_existing: TYPE_E
+  "pre-existing": TYPE_E
