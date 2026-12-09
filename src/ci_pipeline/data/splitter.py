@@ -137,6 +137,13 @@ def _row_level_fallback_split(
     )
 
 
+def _class_distribution(df: pd.DataFrame) -> dict[str, int]:
+    if "failure_type" not in df.columns or df.empty:
+        return {}
+    counts = df["failure_type"].astype(str).value_counts().to_dict()
+    return {str(k): int(v) for k, v in sorted(counts.items())}
+
+
 def _repo_disjoint_split(
     df: pd.DataFrame,
     cfg: SplitConfig,
@@ -169,6 +176,11 @@ def _repo_disjoint_split(
                 "test": cfg.test_ratio,
             },
             "counts": {"train": len(train_df), "val": len(val_df), "test": len(test_df)},
+            "class_distribution": {
+                "train": _class_distribution(train_df),
+                "val": _class_distribution(val_df),
+                "test": _class_distribution(test_df),
+            },
             "repo_counts": {
                 "train": int(train_df["repository"].nunique()),
                 "val": int(val_df["repository"].nunique()),
@@ -185,30 +197,82 @@ def _repo_disjoint_split(
     # Deterministic seeded tie-breakers generated in sorted repo order (row-order independent)
     rng = random.Random(seed)
     tie_breakers = {repo: rng.random() for repo in unique_repos}
-    ordered_repos = sorted(unique_repos, key=lambda r: (-int(repo_counts[r]), tie_breakers[r]))
 
     total_rows = len(df)
-    targets = {
-        "train": total_rows * cfg.train_ratio,
-        "val": total_rows * cfg.val_ratio,
-        "test": total_rows * cfg.test_ratio,
-    }
+    split_ratios = {"train": cfg.train_ratio, "val": cfg.val_ratio, "test": cfg.test_ratio}
+    targets = {s: total_rows * r for s, r in split_ratios.items()}
     assigned_repos: dict[str, list[str]] = {"train": [], "val": [], "test": []}
     cur_rows: dict[str, int] = {"train": 0, "val": 0, "test": 0}
+    split_priority = {"train": 2, "test": 1, "val": 0}
 
-    for idx, repo in enumerate(ordered_repos):
-        remaining_repos = len(ordered_repos) - idx
-        empty_splits = [s for s in ("train", "val", "test") if not assigned_repos[s]]
-        candidates = (
-            empty_splits if len(empty_splits) == remaining_repos else ["train", "val", "test"]
-        )
+    has_labels = "failure_type" in df.columns
+    if has_labels:
+        label_series = df["failure_type"].astype(str)
+        class_totals = {str(k): int(v) for k, v in label_series.value_counts().to_dict().items()}
+        repo_class_counts: dict[str, dict[str, int]] = {r: {} for r in unique_repos}
+        for repo_val, lbl_val in zip(repo_series.tolist(), label_series.tolist(), strict=True):
+            bucket = repo_class_counts[repo_val]
+            bucket[lbl_val] = bucket.get(lbl_val, 0) + 1
 
-        best_split = max(
-            candidates,
-            key=lambda s: (targets[s] - cur_rows[s]) / max(targets[s], 1.0),
+        # Place repos with rarest classes first so rare subtypes spread across all 3 splits.
+        ordered_repos = sorted(
+            unique_repos,
+            key=lambda r: (
+                min(class_totals[c] for c in repo_class_counts[r]),
+                -int(repo_counts[r]),
+                tie_breakers[r],
+            ),
         )
-        assigned_repos[best_split].append(repo)
-        cur_rows[best_split] += int(repo_counts[repo])
+        cur_class: dict[str, dict[str, int]] = {
+            s: {c: 0 for c in class_totals} for s in ("train", "val", "test")
+        }
+        class_targets: dict[str, dict[str, float]] = {
+            s: {c: class_totals[c] * split_ratios[s] for c in class_totals}
+            for s in ("train", "val", "test")
+        }
+
+        for idx, repo in enumerate(ordered_repos):
+            remaining_repos = len(ordered_repos) - idx
+            empty_splits = [s for s in ("train", "val", "test") if not assigned_repos[s]]
+            candidates = (
+                empty_splits if len(empty_splits) == remaining_repos else ["train", "val", "test"]
+            )
+            r_classes = repo_class_counts[repo]
+
+            def _score_split(s: str, _rc: dict[str, int] = r_classes) -> tuple[float, float, int]:
+                class_score = 0.0
+                for c, cnt in _rc.items():
+                    rarity_weight = total_rows / max(float(class_totals[c]), 1.0)
+                    deficit = (class_targets[s][c] - cur_class[s][c]) / max(
+                        class_targets[s][c], 1.0
+                    )
+                    zero_bonus = 2.0 if cur_class[s][c] == 0 else 0.0
+                    class_score += rarity_weight * (deficit + zero_bonus) * (cnt / max(repo_counts[repo], 1))
+                row_deficit = (targets[s] - cur_rows[s]) / max(targets[s], 1.0)
+                return (class_score + row_deficit, row_deficit, split_priority[s])
+
+            best_split = max(candidates, key=_score_split)
+            assigned_repos[best_split].append(repo)
+            cur_rows[best_split] += int(repo_counts[repo])
+            for c, cnt in r_classes.items():
+                cur_class[best_split][c] += cnt
+    else:
+        ordered_repos = sorted(
+            unique_repos, key=lambda r: (-int(repo_counts[r]), tie_breakers[r])
+        )
+        for idx, repo in enumerate(ordered_repos):
+            remaining_repos = len(ordered_repos) - idx
+            empty_splits = [s for s in ("train", "val", "test") if not assigned_repos[s]]
+            candidates = (
+                empty_splits if len(empty_splits) == remaining_repos else ["train", "val", "test"]
+            )
+
+            best_split = max(
+                candidates,
+                key=lambda s: (targets[s] - cur_rows[s]) / max(targets[s], 1.0),
+            )
+            assigned_repos[best_split].append(repo)
+            cur_rows[best_split] += int(repo_counts[repo])
 
     train_repos = set(assigned_repos["train"])
     val_repos = set(assigned_repos["val"])
@@ -252,6 +316,11 @@ def _repo_disjoint_split(
             "test": cfg.test_ratio,
         },
         "counts": {"train": len(train_df), "val": len(val_df), "test": len(test_df)},
+        "class_distribution": {
+            "train": _class_distribution(train_df),
+            "val": _class_distribution(val_df),
+            "test": _class_distribution(test_df),
+        },
         "repo_counts": {
             "train": len(train_repos),
             "val": len(val_repos),
@@ -336,6 +405,11 @@ def _chronological_split(
             "test": cfg.test_ratio,
         },
         "counts": {"train": len(train_df), "val": len(val_df), "test": len(test_df)},
+        "class_distribution": {
+            "train": _class_distribution(train_df),
+            "val": _class_distribution(val_df),
+            "test": _class_distribution(test_df),
+        },
         "missing_timestamps_count": missing_count,
         "time_bounds": time_bounds,
     }

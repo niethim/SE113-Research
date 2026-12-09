@@ -315,15 +315,75 @@ def _parse_tagged_patch_sections(text: str) -> dict[str, str]:
     return {col: "\n".join(lines).strip() for col, lines in buckets.items()}
 
 
+_CODEBLEU_LANG_MAP: dict[str, str] = {
+    "python": "python",
+    "py": "python",
+    "go": "go",
+    "golang": "go",
+    "rust": "rust",
+    "rs": "rust",
+    "c#": "c_sharp",
+    "csharp": "c_sharp",
+    "c_sharp": "c_sharp",
+    "java": "java",
+    "javascript": "javascript",
+    "js": "javascript",
+    "typescript": "javascript",
+    "ts": "javascript",
+    "c++": "cpp",
+    "cpp": "cpp",
+    "c": "c",
+}
+
+
+def _strip_diff_for_codebleu(text: str) -> str:
+    """Extract code lines from a tagged unified diff so CodeBLEU's AST/DFG parsers can parse it."""
+    if not text or not text.strip():
+        return ""
+    code_lines: list[str] = []
+    for line in text.splitlines():
+        s = line.rstrip()
+        if not s:
+            continue
+        if s in TAG_TO_PATCH_COLUMN:
+            continue
+        if s.startswith(("diff --git ", "index ", "--- ", "+++ ", "@@ ", "new file mode ", "deleted file mode ", "\\ No newline")):
+            continue
+        if line.startswith(("+", "-", " ")):
+            code_lines.append(line[1:])
+        else:
+            code_lines.append(line)
+    return "\n".join(code_lines).strip()
+
+
+def compute_codebleu(reference: str, hypothesis: str, language: str = "python") -> float:
+    """Compute CodeBLEU (Ren et al., 2020) over extracted code lines, falling back to BLEU-4."""
+    ref_code = _strip_diff_for_codebleu(reference)
+    hyp_code = _strip_diff_for_codebleu(hypothesis)
+    if not ref_code or not hyp_code:
+        return 0.0
+    cb_lang = _CODEBLEU_LANG_MAP.get((language or "python").strip().lower(), "python")
+    try:
+        from codebleu import calc_codebleu  # type: ignore[import-untyped]
+
+        res = calc_codebleu([ref_code], [hyp_code], lang=cb_lang)
+        val = float(res.get("codebleu", 0.0))
+        return float(max(0.0, min(1.0, val))) if math.isfinite(val) else 0.0
+    except Exception:
+        return compute_bleu4(ref_code, hyp_code)
+
+
 def compute_patch_metrics(
     references: Sequence[str],
     predictions: Sequence[str],
+    languages: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """Compute overall and per-category Stage 2 tagged patch generation metrics."""
+    """Compute overall and per-category Stage 2 tagged patch generation metrics (CodeBLEU + BLEU-4)."""
     n = _check_equal_lengths(("references", "predictions"), (references, predictions))
     if n == 0:
         return {
             "exact_match": 0.0,
+            "mean_codebleu": 0.0,
             "mean_bleu4": 0.0,
             "valid_diff_rate": 0.0,
             "non_empty_pred_rate": 0.0,
@@ -333,6 +393,7 @@ def compute_patch_metrics(
                     "support": 0,
                     "pred_count": 0,
                     "exact_match": 0.0,
+                    "mean_codebleu": 0.0,
                     "mean_bleu4": 0.0,
                     "valid_diff_rate": 0.0,
                 }
@@ -340,20 +401,24 @@ def compute_patch_metrics(
             },
         }
 
+    langs = list(languages) if languages is not None and len(languages) == n else ["python"] * n
+
     exact_matches = 0
     bleu_scores: list[float] = []
+    codebleu_scores: list[float] = []
     valid_diffs = 0
     non_empty_preds = 0
 
-    cat_pairs: dict[str, list[tuple[str, str]]] = {col: [] for col in PATCH_COLUMNS}
+    cat_pairs: dict[str, list[tuple[str, str, str]]] = {col: [] for col in PATCH_COLUMNS}
     cat_pred_counts: dict[str, int] = {col: 0 for col in PATCH_COLUMNS}
 
-    for ref, pred in zip(references, predictions, strict=True):
+    for ref, pred, lang in zip(references, predictions, langs, strict=True):
         ref_s = (ref or "").strip()
         pred_s = (pred or "").strip()
         if ref_s == pred_s:
             exact_matches += 1
         bleu_scores.append(compute_bleu4(ref_s, pred_s))
+        codebleu_scores.append(compute_codebleu(ref_s, pred_s, language=lang))
         if pred_s:
             non_empty_preds += 1
         if is_valid_unified_diff(pred_s):
@@ -365,7 +430,7 @@ def compute_patch_metrics(
             if pred_sections[col]:
                 cat_pred_counts[col] += 1
             if ref_sections[col]:
-                cat_pairs[col].append((ref_sections[col], pred_sections[col]))
+                cat_pairs[col].append((ref_sections[col], pred_sections[col], lang))
 
     per_category: dict[str, dict[str, Any]] = {}
     for col in PATCH_COLUMNS:
@@ -376,6 +441,7 @@ def compute_patch_metrics(
                 "support": 0,
                 "pred_count": cat_pred_counts[col],
                 "exact_match": 0.0,
+                "mean_codebleu": 0.0,
                 "mean_bleu4": 0.0,
                 "valid_diff_rate": 0.0,
             }
@@ -383,13 +449,15 @@ def compute_patch_metrics(
             per_category[col] = {
                 "support": support,
                 "pred_count": cat_pred_counts[col],
-                "exact_match": sum(1 for r, p in pairs if r == p) / support,
-                "mean_bleu4": sum(compute_bleu4(r, p) for r, p in pairs) / support,
-                "valid_diff_rate": sum(1 for _, p in pairs if is_valid_unified_diff(p)) / support,
+                "exact_match": sum(1 for r, p, _ in pairs if r == p) / support,
+                "mean_codebleu": sum(compute_codebleu(r, p, language=lg) for r, p, lg in pairs) / support,
+                "mean_bleu4": sum(compute_bleu4(r, p) for r, p, _ in pairs) / support,
+                "valid_diff_rate": sum(1 for _, p, _ in pairs if is_valid_unified_diff(p)) / support,
             }
 
     return {
         "exact_match": exact_matches / n,
+        "mean_codebleu": sum(codebleu_scores) / n,
         "mean_bleu4": sum(bleu_scores) / n,
         "valid_diff_rate": valid_diffs / n,
         "non_empty_pred_rate": non_empty_preds / n,
@@ -542,6 +610,7 @@ def _render_eval_markdown(report: dict[str, Any]) -> str:
                 "| Metric | Value |",
                 "| :--- | ---: |",
                 f"| Exact Match | {_fmt_metric(sp.get('exact_match'))} |",
+                f"| Mean CodeBLEU | {_fmt_metric(sp.get('mean_codebleu'))} |",
                 f"| Mean BLEU-4 | {_fmt_metric(sp.get('mean_bleu4'))} |",
                 f"| Valid Diff Rate | {_fmt_metric(sp.get('valid_diff_rate'))} |",
                 f"| Non-Empty Pred Rate | {_fmt_metric(sp.get('non_empty_pred_rate'))} |",
@@ -549,8 +618,8 @@ def _render_eval_markdown(report: dict[str, Any]) -> str:
                 "",
                 "### Per-Category Patch Metrics",
                 "",
-                "| Category | Support | Pred Count | Exact Match | Mean BLEU-4 | Valid Diff Rate |",
-                "| :--- | ---: | ---: | ---: | ---: | ---: |",
+                "| Category | Support | Pred Count | Exact Match | Mean CodeBLEU | Mean BLEU-4 | Valid Diff Rate |",
+                "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
             ]
         )
         per_cat = sp.get("per_category") or {}
@@ -559,6 +628,7 @@ def _render_eval_markdown(report: dict[str, Any]) -> str:
             lines.append(
                 f"| {col} | {stats.get('support', 0)} | {stats.get('pred_count', 0)} "
                 f"| {_fmt_metric(stats.get('exact_match', 0.0))} "
+                f"| {_fmt_metric(stats.get('mean_codebleu', 0.0))} "
                 f"| {_fmt_metric(stats.get('mean_bleu4', 0.0))} "
                 f"| {_fmt_metric(stats.get('valid_diff_rate', 0.0))} |"
             )

@@ -289,6 +289,10 @@ class Stage1TrainConfig(BaseModel):
     gradient_checkpointing: bool = True
     max_grad_norm: float = Field(default=1.0, gt=0)
     threshold_metric: Literal["f1", "recall"] = "f1"
+    freeze_encoder: bool = False
+    supcon_weight: float = Field(default=0.0, ge=0.0, le=1.0)
+    supcon_temperature: float = Field(default=0.1, gt=0.0)
+    warmup_ratio: float = Field(default=0.1, ge=0.0, le=0.5)
 
 
 class Stage2ClfTrainConfig(BaseModel):
@@ -306,6 +310,10 @@ class Stage2ClfTrainConfig(BaseModel):
     gradient_checkpointing: bool = True
     max_grad_norm: float = Field(default=1.0, gt=0)
     class_weights: Literal["balanced", "none"] = "balanced"
+    freeze_encoder: bool = False
+    supcon_weight: float = Field(default=0.0, ge=0.0, le=1.0)
+    supcon_temperature: float = Field(default=0.1, gt=0.0)
+    warmup_ratio: float = Field(default=0.1, ge=0.0, le=0.5)
 
 
 class Stage2PatchTrainConfig(BaseModel):

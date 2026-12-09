@@ -328,6 +328,15 @@ def extract_act0_fields(
 
     # Strictly read slot 0 ONLY — slots 1 and 2 are future T2/oracle signals.
     slot0 = parsed[0]
+    if isinstance(slot0, (str, bytes, bytearray)):
+        try:
+            slot0 = parse_nested_cell(slot0, max_bytes=cfg.max_json_cell_bytes)
+        except ValueError as exc:
+            logger.warning(
+                "Failed to parse actions_runs[0] JSON string; defaulting to empty act0: %s", exc
+            )
+            return _empty_act0_fields()
+
     if isinstance(slot0, Mapping):
         runs: list[Mapping[str, Any]] = [slot0]
     elif isinstance(slot0, (list, tuple)):
@@ -337,8 +346,6 @@ def extract_act0_fields(
 
     if not runs:
         return _empty_act0_fields()
-
-    act0_failed = any(_to_bool(r.get("failed"), default=False) for r in runs)
 
     return_codes = [
         rc for r in runs if (rc := _to_int_or_none(r.get("return_code"))) is not None
@@ -359,6 +366,11 @@ def extract_act0_fields(
     summary_budget = min(cfg.max_stderr_chars, _MAX_TEST_SUMMARY_CHARS)
     act0_test_summary = _summarize_failing_tests(runs, max_chars=summary_budget)
 
+    failed_flag = any(_to_bool(r.get("failed"), default=False) for r in runs)
+    has_nonzero_rc = act0_return_code is not None and act0_return_code != 0
+    has_failing_tests = bool(act0_test_summary)
+    act0_failed = failed_flag or has_nonzero_rc or has_failing_tests
+
     return {
         "act0_present": True,
         "act0_failed": act0_failed,
@@ -366,6 +378,101 @@ def extract_act0_fields(
         "act0_stdout": act0_stdout,
         "act0_stderr": act0_stderr,
         "act0_test_summary": act0_test_summary,
+    }
+
+
+def _unquote_diff_path(raw: str) -> str:
+    path = raw.strip()
+    if len(path) >= 2 and path[0] == '"' and path[-1] == '"':
+        inner = path[1:-1]
+        return (
+            inner.replace('\\"', '"')
+            .replace("\\t", "\t")
+            .replace("\\n", "\n")
+            .replace("\\\\", "\\")
+        )
+    return path
+
+
+def extract_stats_from_unified_diff(
+    diff_text: str,
+    ignored_lockfiles: list[str] | tuple[str, ...] | frozenset[str] = (),
+) -> dict[str, Any]:
+    """Parse files_changed, lines_added, lines_deleted, and changed_paths from a unified diff."""
+    if not diff_text or not diff_text.strip():
+        return {
+            "files_changed": 0,
+            "lines_added": 0,
+            "lines_deleted": 0,
+            "changed_paths": "",
+        }
+
+    ignored = frozenset(ignored_lockfiles)
+    sections: list[list[str]] = []
+    current: list[str] = []
+    for line in diff_text.splitlines():
+        if line.startswith("diff --git "):
+            if current:
+                sections.append(current)
+            current = [line]
+        elif current:
+            current.append(line)
+        elif line.startswith("--- "):
+            current = [line]
+    if current:
+        sections.append(current)
+
+    changed_paths: list[str] = []
+    seen_paths: set[str] = set()
+    lines_added = 0
+    lines_deleted = 0
+
+    for section in sections:
+        path = ""
+        for line in section[:10]:
+            if line.startswith("+++ ") and line != "+++ /dev/null":
+                raw = _unquote_diff_path(line[4:])
+                path = raw[2:] if raw.startswith("b/") else raw
+                break
+            if line.startswith("rename to "):
+                path = _unquote_diff_path(line[len("rename to ") :])
+                break
+        if not path:
+            for line in section[:10]:
+                if line.startswith("--- ") and line != "--- /dev/null":
+                    raw = _unquote_diff_path(line[4:])
+                    path = raw[2:] if raw.startswith("a/") else raw
+                    break
+        if not path and section and section[0].startswith("diff --git "):
+            rest = section[0][len("diff --git ") :]
+            idx = rest.rfind(" b/")
+            if idx != -1:
+                path = _unquote_diff_path(rest[idx + 3 :])
+
+        if path and Path(path).name in ignored:
+            continue
+
+        if path and path not in seen_paths:
+            seen_paths.add(path)
+            changed_paths.append(path)
+
+        in_hunk = False
+        for line in section:
+            if line.startswith("@@ "):
+                in_hunk = True
+                continue
+            if not in_hunk:
+                continue
+            if line.startswith("+") and not line.startswith("+++ "):
+                lines_added += 1
+            elif line.startswith("-") and not line.startswith("--- "):
+                lines_deleted += 1
+
+    return {
+        "files_changed": len(changed_paths),
+        "lines_added": lines_added,
+        "lines_deleted": lines_deleted,
+        "changed_paths": ",".join(changed_paths),
     }
 
 
@@ -543,6 +650,16 @@ def normalize_to_prepared_df(
         lines_added = _to_int32_default(row.get("lines_added"), 0)
         lines_deleted = _to_int32_default(row.get("lines_deleted"), 0)
         changed_paths = _sanitize_str(row.get("changed_paths"))
+
+        if incoming_diff and files_changed == 0 and not changed_paths:
+            diff_stats = extract_stats_from_unified_diff(
+                incoming_diff,
+                ignored_lockfiles=cfg.git.ignored_lockfiles,
+            )
+            files_changed = diff_stats["files_changed"]
+            lines_added = diff_stats["lines_added"]
+            lines_deleted = diff_stats["lines_deleted"]
+            changed_paths = diff_stats["changed_paths"]
 
         raw_actions = row.get("actions_runs") if has_actions_runs else None
         if has_actions_runs and not _is_scalar_null(raw_actions):

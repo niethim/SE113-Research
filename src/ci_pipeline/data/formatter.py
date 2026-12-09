@@ -342,11 +342,19 @@ def format_stage2_text(
     else:
         ci_status = "MISSING"
 
+    rc_raw = row.get("act0_return_code")
+    rc_str = "none" if _is_null(rc_raw) else str(_safe_int(rc_raw))
+    summary_text = _safe_str(row.get("act0_test_summary")).strip()
+    fail_test_count = (
+        len([ln for ln in summary_text.splitlines() if ln.strip()]) if summary_text else 0
+    )
+    ci_status_full = f"{ci_status} rc={rc_str} fail_tests={fail_test_count}"
+
     ci_log = extract_prioritized_ci_log(
         act0_present=act0_present,
         act0_stdout=_safe_str(row.get("act0_stdout")),
         act0_stderr=_safe_str(row.get("act0_stderr")),
-        act0_test_summary=_safe_str(row.get("act0_test_summary")),
+        act0_test_summary=summary_text,
         max_chars=config.max_ci_log_chars,
     )
     diff = _safe_str(row.get("incoming_diff"))[: config.max_diff_chars_stage2]
@@ -356,7 +364,7 @@ def format_stage2_text(
         f"[STATS] files={files_changed} +{lines_added} -{lines_deleted} "
         f"[PATHS] {paths} "
         f"[MSG] {msg} "
-        f"[CI_STATUS] {ci_status} "
+        f"[CI_STATUS] {ci_status_full} "
         f"[CI_LOG] {ci_log} "
         f"[DIFF] {diff}"
     )
