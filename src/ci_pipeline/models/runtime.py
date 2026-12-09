@@ -143,6 +143,67 @@ def check_finite_loss(loss: torch.Tensor, step: int, stage: str) -> float:
     return loss_val
 
 
+def build_warmup_cosine_scheduler(
+    optimizer: torch.optim.Optimizer,
+    total_steps: int,
+    warmup_ratio: float = 0.1,
+) -> torch.optim.lr_scheduler.LambdaLR:
+    """Linear warmup followed by cosine decay down to 10% of peak learning rate."""
+    total = max(1, int(total_steps))
+    warmup = max(0, int(round(total * warmup_ratio)))
+
+    def _lr_lambda(step: int) -> float:
+        if warmup > 0 and step < warmup:
+            return float(step + 1) / float(warmup)
+        if total <= warmup:
+            return 1.0
+        progress = min(1.0, float(step - warmup) / float(max(1, total - warmup)))
+        return 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * progress))
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, _lr_lambda)
+
+
+def supervised_contrastive_loss(
+    embeddings: torch.Tensor,
+    labels: torch.Tensor,
+    bank_embeddings: torch.Tensor | None = None,
+    bank_labels: torch.Tensor | None = None,
+    temperature: float = 0.1,
+) -> torch.Tensor:
+    """Supervised Contrastive Loss (Khosla et al., 2020) with optional detached anchor bank."""
+    anchors = torch.nn.functional.normalize(embeddings.float(), p=2, dim=-1)
+    if bank_embeddings is not None and bank_labels is not None and bank_embeddings.numel() > 0:
+        all_emb = torch.cat([anchors, bank_embeddings.detach().float()], dim=0)
+        all_lbl = torch.cat([labels, bank_labels.detach()], dim=0)
+    else:
+        all_emb = anchors
+        all_lbl = labels
+
+    n_anc = anchors.shape[0]
+    n_all = all_emb.shape[0]
+    if n_all < 2:
+        return anchors.new_tensor(0.0)
+
+    sim = torch.matmul(anchors, all_emb.T) / max(float(temperature), 1e-4)
+    self_mask = torch.zeros((n_anc, n_all), dtype=torch.bool, device=anchors.device)
+    self_mask.scatter_(1, torch.arange(n_anc, device=anchors.device).unsqueeze(1), True)
+
+    sim_masked = sim.masked_fill(self_mask, float("-inf"))
+    logits_max, _ = sim_masked.max(dim=1, keepdim=True)
+    logits = sim - logits_max.detach()
+    exp_logits = torch.exp(logits).masked_fill(self_mask, 0.0)
+    log_prob = logits - torch.log(exp_logits.sum(dim=1, keepdim=True).clamp_min(1e-12))
+
+    pos_mask = (labels.unsqueeze(1) == all_lbl.unsqueeze(0)) & (~self_mask)
+    pos_counts = pos_mask.sum(dim=1)
+    valid = pos_counts > 0
+    if not valid.any():
+        return anchors.new_tensor(0.0)
+
+    mean_log_prob_pos = (pos_mask.float() * log_prob).sum(dim=1)[valid] / pos_counts[valid].float()
+    return -mean_log_prob_pos.mean()
+
+
 def _is_oom_error(exc: BaseException) -> bool:
     if isinstance(exc, torch.OutOfMemoryError):
         return True

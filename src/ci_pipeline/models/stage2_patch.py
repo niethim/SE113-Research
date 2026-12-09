@@ -25,6 +25,7 @@ from ci_pipeline.data.formatter import (
 from ci_pipeline.eval.metrics import compute_patch_metrics
 from ci_pipeline.models.runtime import (
     DeviceProfile,
+    build_warmup_cosine_scheduler,
     check_finite_loss,
     cleanup_cuda_memory,
     enable_memory_savers,
@@ -387,6 +388,16 @@ def train_stage2_patch(
         current_bs = cfg.batch_size
         global_step = 0
         epoch_losses: list[float] = []
+        steps_per_epoch = max(
+            1,
+            (n_train + (cfg.batch_size * cfg.grad_accum_steps) - 1)
+            // (cfg.batch_size * cfg.grad_accum_steps),
+        )
+        scheduler = build_warmup_cosine_scheduler(
+            optimizer,
+            total_steps=steps_per_epoch * cfg.epochs,
+            warmup_ratio=0.1,
+        )
 
         for epoch in range(cfg.epochs):
             model.train()
@@ -423,6 +434,7 @@ def train_stage2_patch(
                 )
                 if used_bs < init_bs:
                     current_bs = used_bs
+                scheduler.step()
                 epoch_loss_sum += win_loss * len(window_indices)
                 idx += len(window_indices)
 

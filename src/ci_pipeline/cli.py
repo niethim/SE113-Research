@@ -441,6 +441,22 @@ def train_s1_cmd(
     batch_size: Annotated[
         int | None, typer.Option("--batch-size", help="Training batch size override.")
     ] = None,
+    grad_accum_steps: Annotated[
+        int | None, typer.Option("--grad-accum-steps", help="Gradient accumulation override.")
+    ] = None,
+    learning_rate: Annotated[
+        float | None, typer.Option("--learning-rate", help="Learning rate override.")
+    ] = None,
+    supcon_weight: Annotated[
+        float | None, typer.Option("--supcon-weight", help="SupCon loss weight [0..1].")
+    ] = None,
+    freeze_encoder: Annotated[
+        bool,
+        typer.Option(
+            "--freeze-encoder",
+            help="Freeze pretrained encoder weights and train only the classification head.",
+        ),
+    ] = False,
     cpu: Annotated[bool, typer.Option("--cpu", help="Force CPU execution.")] = False,
 ) -> None:
     """Fine-tune Stage 1 binary defect screener (CodeBERT) with threshold calibration."""
@@ -453,6 +469,8 @@ def train_s1_cmd(
         command="train-s1",
         splits_dir=str(splits_dir),
         output_dir=str(output_dir),
+        freeze_encoder=freeze_encoder,
+        supcon_weight=supcon_weight,
         cpu=cpu,
     )
     try:
@@ -464,6 +482,14 @@ def train_s1_cmd(
             s1_updates["epochs"] = epochs
         if batch_size is not None:
             s1_updates["batch_size"] = batch_size
+        if grad_accum_steps is not None:
+            s1_updates["grad_accum_steps"] = grad_accum_steps
+        if learning_rate is not None:
+            s1_updates["learning_rate"] = learning_rate
+        if supcon_weight is not None:
+            s1_updates["supcon_weight"] = supcon_weight
+        if freeze_encoder:
+            s1_updates["freeze_encoder"] = True
         s1_cfg = Stage1TrainConfig.model_validate(s1_updates)
 
         splits = load_splits(splits_dir)
@@ -506,6 +532,22 @@ def train_s2_clf_cmd(
     batch_size: Annotated[
         int | None, typer.Option("--batch-size", help="Training batch size override.")
     ] = None,
+    grad_accum_steps: Annotated[
+        int | None, typer.Option("--grad-accum-steps", help="Gradient accumulation override.")
+    ] = None,
+    learning_rate: Annotated[
+        float | None, typer.Option("--learning-rate", help="Learning rate override.")
+    ] = None,
+    supcon_weight: Annotated[
+        float | None, typer.Option("--supcon-weight", help="SupCon loss weight [0..1].")
+    ] = None,
+    freeze_encoder: Annotated[
+        bool,
+        typer.Option(
+            "--freeze-encoder",
+            help="Freeze pretrained encoder weights and train only the classification head.",
+        ),
+    ] = False,
     cpu: Annotated[bool, typer.Option("--cpu", help="Force CPU execution.")] = False,
 ) -> None:
     """Fine-tune Stage 2 5-class failure subtyping classifier (TYPE_A..TYPE_E)."""
@@ -518,6 +560,8 @@ def train_s2_clf_cmd(
         command="train-s2-clf",
         splits_dir=str(splits_dir),
         output_dir=str(output_dir),
+        freeze_encoder=freeze_encoder,
+        supcon_weight=supcon_weight,
         cpu=cpu,
     )
     try:
@@ -529,6 +573,14 @@ def train_s2_clf_cmd(
             s2_updates["epochs"] = epochs
         if batch_size is not None:
             s2_updates["batch_size"] = batch_size
+        if grad_accum_steps is not None:
+            s2_updates["grad_accum_steps"] = grad_accum_steps
+        if learning_rate is not None:
+            s2_updates["learning_rate"] = learning_rate
+        if supcon_weight is not None:
+            s2_updates["supcon_weight"] = supcon_weight
+        if freeze_encoder:
+            s2_updates["freeze_encoder"] = True
         s2_cfg = Stage2ClfTrainConfig.model_validate(s2_updates)
 
         splits = load_splits(splits_dir)
@@ -570,6 +622,12 @@ def train_s2_patch_cmd(
     batch_size: Annotated[
         int | None, typer.Option("--batch-size", help="Training batch size override.")
     ] = None,
+    grad_accum_steps: Annotated[
+        int | None, typer.Option("--grad-accum-steps", help="Gradient accumulation override.")
+    ] = None,
+    learning_rate: Annotated[
+        float | None, typer.Option("--learning-rate", help="Learning rate override.")
+    ] = None,
     cpu: Annotated[bool, typer.Option("--cpu", help="Force CPU execution.")] = False,
 ) -> None:
     """Fine-tune Stage 2 tagged patch generator (CodeT5-small)."""
@@ -593,6 +651,10 @@ def train_s2_patch_cmd(
             patch_updates["epochs"] = epochs
         if batch_size is not None:
             patch_updates["batch_size"] = batch_size
+        if grad_accum_steps is not None:
+            patch_updates["grad_accum_steps"] = grad_accum_steps
+        if learning_rate is not None:
+            patch_updates["learning_rate"] = learning_rate
         patch_cfg = Stage2PatchTrainConfig.model_validate(patch_updates)
 
         splits = load_splits(splits_dir)
@@ -720,7 +782,16 @@ def evaluate_cmd(
                 batch_size=cfg.stage2_patch.eval_batch_size,
                 prefer_cuda=prefer_cuda,
             )
-            stage2_patch_metrics = compute_patch_metrics(patch_refs, s2_patch_eval["raw_patches"])
+            patch_langs = (
+                patch_df["language"].astype(str).tolist()
+                if "language" in patch_df.columns
+                else None
+            )
+            stage2_patch_metrics = compute_patch_metrics(
+                patch_refs,
+                s2_patch_eval["raw_patches"],
+                languages=patch_langs,
+            )
         else:
             stage2_patch_metrics = compute_patch_metrics([], [])
 

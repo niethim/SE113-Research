@@ -17,6 +17,7 @@ from ci_pipeline.data.formatter import format_stage1_series
 from ci_pipeline.eval.metrics import calibrate_stage1_threshold, compute_stage1_metrics
 from ci_pipeline.models.runtime import (
     DeviceProfile,
+    build_warmup_cosine_scheduler,
     check_finite_loss,
     cleanup_cuda_memory,
     enable_memory_savers,
@@ -24,6 +25,7 @@ from ci_pipeline.models.runtime import (
     run_with_oom_backoff,
     save_checkpoint_atomically,
     set_global_seed,
+    supervised_contrastive_loss,
 )
 
 STAGE1_META_FILENAME = "stage1_meta.json"
@@ -204,15 +206,22 @@ def train_stage1(
             cfg.model_name_or_path,
             **model_kwargs,
         )
-        enable_memory_savers(model, cfg.gradient_checkpointing)
+        if cfg.freeze_encoder:
+            base_model = getattr(model, "base_model", None)
+            if base_model is not None:
+                for param in base_model.parameters():
+                    param.requires_grad = False
+        else:
+            enable_memory_savers(model, cfg.gradient_checkpointing)
         model.to(profile.device)
 
         class_weights = compute_stage1_class_weights(train_labels)
         weight_tensor = class_weights.to(profile.device) if class_weights is not None else None
         criterion = torch.nn.CrossEntropyLoss(weight=weight_tensor)
 
+        trainable_params = [p for p in model.parameters() if p.requires_grad]
         optimizer = torch.optim.AdamW(
-            model.parameters(),
+            trainable_params,
             lr=cfg.learning_rate,
             weight_decay=cfg.weight_decay,
         )
@@ -223,6 +232,17 @@ def train_stage1(
         global_step = 0
         epoch_mean_losses: list[float] = []
 
+        steps_per_epoch = max(1, (n_train + (cfg.batch_size * cfg.grad_accum_steps) - 1) // (cfg.batch_size * cfg.grad_accum_steps))
+        scheduler = build_warmup_cosine_scheduler(
+            optimizer,
+            total_steps=steps_per_epoch * cfg.epochs,
+            warmup_ratio=cfg.warmup_ratio,
+        )
+        use_supcon = cfg.supcon_weight > 0.0
+        bank_max = 64
+        best_val_score = -1.0
+        best_state_dict: dict[str, torch.Tensor] | None = None
+
         for epoch in range(cfg.epochs):
             model.train()
             optimizer.zero_grad(set_to_none=True)
@@ -231,6 +251,8 @@ def train_stage1(
 
             epoch_loss_sum = 0.0
             idx = 0
+            bank_embs: list[torch.Tensor] = []
+            bank_lbls: list[torch.Tensor] = []
 
             while idx < n_train:
                 window_size = effective_batch_size * cfg.grad_accum_steps
@@ -241,12 +263,14 @@ def train_stage1(
                     micro_bs: int,
                     win_indices: list[int] = window_indices,
                     step_base: int = global_step,
-                ) -> tuple[float, int]:
+                ) -> tuple[float, int, list[torch.Tensor], list[torch.Tensor]]:
                     optimizer.zero_grad(set_to_none=True)
                     win_len = float(len(win_indices))
                     weighted_loss_sum = 0.0
                     local_step = step_base
                     unscaled = False
+                    new_embs: list[torch.Tensor] = []
+                    new_lbls: list[torch.Tensor] = []
                     try:
                         for offset in range(0, len(win_indices), micro_bs):
                             local_step += 1
@@ -270,8 +294,24 @@ def train_stage1(
                                 enabled=profile.use_fp16,
                                 dtype=profile.amp_dtype,
                             ):
-                                outputs = model(**encoded)
-                                loss = criterion(outputs.logits, batch_targets)
+                                outputs = model(**encoded, output_hidden_states=use_supcon)
+                                ce_loss = criterion(outputs.logits, batch_targets)
+                                if use_supcon:
+                                    cls_emb = outputs.hidden_states[-1][:, 0, :]
+                                    b_e = torch.cat(bank_embs, dim=0) if bank_embs else None
+                                    b_l = torch.cat(bank_lbls, dim=0) if bank_lbls else None
+                                    sc_loss = supervised_contrastive_loss(
+                                        cls_emb,
+                                        batch_targets,
+                                        bank_embeddings=b_e,
+                                        bank_labels=b_l,
+                                        temperature=cfg.supcon_temperature,
+                                    )
+                                    loss = (1.0 - cfg.supcon_weight) * ce_loss + cfg.supcon_weight * sc_loss
+                                    new_embs.append(cls_emb.detach())
+                                    new_lbls.append(batch_targets.detach())
+                                else:
+                                    loss = ce_loss
 
                             loss_val = check_finite_loss(loss, step=local_step, stage="stage1")
                             weight = len(batch_idxs) / win_len
@@ -282,12 +322,13 @@ def train_stage1(
                         if scaler.is_enabled():
                             unscaled = True
                         scaler.unscale_(optimizer)
-                        torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
+                        torch.nn.utils.clip_grad_norm_(trainable_params, cfg.max_grad_norm)
                         scaler.step(optimizer)
                         scaler.update()
+                        scheduler.step()
                         unscaled = False
                         optimizer.zero_grad(set_to_none=True)
-                        return weighted_loss_sum, local_step
+                        return weighted_loss_sum, local_step, new_embs, new_lbls
                     except BaseException:
                         optimizer.zero_grad(set_to_none=True)
                         if unscaled and scaler.is_enabled():
@@ -297,17 +338,53 @@ def train_stage1(
                                 scaler.update(new_scale=scaler.get_scale())
                         raise
 
-                (win_loss, global_step), used_bs = run_with_oom_backoff(
+                (win_loss, global_step, added_embs, added_lbls), used_bs = run_with_oom_backoff(
                     init_micro_bs,
                     _run_window,
                 )
                 if used_bs < init_micro_bs:
                     effective_batch_size = used_bs
 
+                if use_supcon and added_embs:
+                    bank_embs.extend(added_embs)
+                    bank_lbls.extend(added_lbls)
+                    while sum(t.shape[0] for t in bank_embs) > bank_max and len(bank_embs) > 1:
+                        bank_embs.pop(0)
+                        bank_lbls.pop(0)
+
                 idx += len(window_indices)
                 epoch_loss_sum += win_loss * len(window_indices)
 
             epoch_mean_losses.append(epoch_loss_sum / float(n_train))
+
+            if val_texts:
+                ep_val_probs = _predict_positive_probs(
+                    model=model,
+                    tokenizer=tokenizer,
+                    texts=val_texts,
+                    max_length=cfg.max_length,
+                    batch_size=cfg.eval_batch_size,
+                    profile=profile,
+                )
+                ep_cal = calibrate_stage1_threshold(
+                    val_labels,
+                    ep_val_probs,
+                    metric=cfg.threshold_metric,
+                )
+                ep_metrics = compute_stage1_metrics(
+                    val_labels,
+                    ep_val_probs,
+                    threshold=float(ep_cal["threshold"]),
+                )
+                ep_score = float(ep_metrics.get("pr_auc") or 0.0) * 0.5 + float(ep_metrics["f1"]) * 0.5
+                if ep_score > best_val_score:
+                    best_val_score = ep_score
+                    best_state_dict = {
+                        k: v.detach().cpu().clone() for k, v in model.state_dict().items()
+                    }
+
+        if best_state_dict is not None:
+            model.load_state_dict({k: v.to(profile.device) for k, v in best_state_dict.items()})
 
         if val_texts:
             val_probs = _predict_positive_probs(
@@ -341,6 +418,8 @@ def train_stage1(
             "train_loss_history": epoch_mean_losses,
             "effective_batch_size": effective_batch_size,
             "model_name_or_path": cfg.model_name_or_path,
+            "freeze_encoder": cfg.freeze_encoder,
+            "supcon_weight": cfg.supcon_weight,
         }
         save_checkpoint_atomically(
             output_dir=out_path,
